@@ -26,6 +26,8 @@ from torch.utils.data import DataLoader
 
 from tensorboardX import SummaryWriter
 from tqdm import tqdm
+import wandb
+from sklearn.metrics import r2_score
 
 class DotDict(dict):
     def __init__(self, **kwds):
@@ -86,6 +88,16 @@ def view_model_param(MODEL_NAME, net_params):
 
 
 """
+    UTILITY FUNCTIONS
+"""
+def compute_r2(y_true, y_pred):
+    """Compute R² score"""
+    y_true_np = y_true.cpu().numpy()
+    y_pred_np = y_pred.cpu().numpy()
+    return r2_score(y_true_np, y_pred_np)
+
+
+"""
     TRAINING CODE
 """
 
@@ -107,9 +119,83 @@ def train_val_pipeline(MODEL_NAME, dataset, params, net_params, dirs):
             print('Time PE:',time.time()-t0)
         
     trainset, valset, testset = dataset.train, dataset.val, dataset.test
-        
+    # Extract run dirs early for potential file outputs
     root_log_dir, root_ckpt_dir, write_file_name, write_config_file = dirs
     device = net_params['device']
+
+    # Optionally reduce labeled training data by ratio
+    labeled_ratio = float(params.get('labeled_ratio', 1.0))
+    label_split_seed = params.get('label_split_seed', None)
+    label_indices_path = params.get('label_indices_path', None)
+    selected_indices = None
+
+    if labeled_ratio < 1.0:
+        # Load precomputed indices if provided
+        if label_indices_path is not None and os.path.isfile(label_indices_path):
+            try:
+                with open(label_indices_path, 'r') as fidx:
+                    selected_indices = json.load(fidx)
+                print(f"[I] Loaded labeled indices from {label_indices_path} (num={len(selected_indices)})")
+            except Exception as e:
+                print(f"[W] Could not read label_indices_path '{label_indices_path}': {e}. Will regenerate indices.")
+                selected_indices = None
+
+        # Generate indices if not loaded
+        if selected_indices is None:
+            import numpy as _np
+            n_total = len(trainset)
+            n_keep = max(1, int(round(n_total * labeled_ratio)))
+            rng = _np.random.RandomState(label_split_seed) if label_split_seed is not None else _np.random
+            all_idx = _np.arange(n_total)
+            rng.shuffle(all_idx)
+            selected_indices = _np.sort(all_idx[:n_keep]).tolist()
+            print(f"[I] Using labeled_ratio={labeled_ratio:.3f}, seed={label_split_seed} -> labeled {n_keep}/{n_total}")
+
+        # Subset the training set to labeled indices
+        trainset = [trainset[i] for i in selected_indices]
+
+        # Persist indices next to config for reproducibility if not provided
+        if label_indices_path is None:
+            indices_out = write_file_name + '_labeled_indices.json'
+            try:
+                with open(indices_out, 'w') as fidx_out:
+                    json.dump(selected_indices, fidx_out)
+                print(f"[I] Saved labeled indices to {indices_out}")
+            except Exception as e:
+                print(f"[W] Failed to save labeled indices: {e}")
+        
+    # Dirs and device already set above
+    
+    # Initialize wandb
+    try:
+        wandb.init(
+            project="molecules-graph-regression",
+            name=f"{MODEL_NAME}_{DATASET_NAME}_{params['seed']}",
+            config={
+                "model": MODEL_NAME,
+                "dataset": DATASET_NAME,
+                "seed": params['seed'],
+                "epochs": params['epochs'],
+                "batch_size": params['batch_size'],
+                "learning_rate": params['init_lr'],
+                "hidden_dim": net_params['hidden_dim'],
+                "num_layers": net_params['L'],
+                "readout": net_params['readout'],
+                "residual": net_params['residual'],
+                "batch_norm": net_params['batch_norm'],
+                "dropout": net_params['dropout'],
+                "in_feat_dropout": net_params['in_feat_dropout'],
+                "num_atom_type": net_params['num_atom_type'],
+                "num_bond_type": net_params['num_bond_type'],
+                "max_time": params.get('max_time', 0)
+            },
+            mode="offline"  # 使用离线模式
+        )
+        use_wandb = True
+        print("Wandb initialized successfully")
+    except Exception as e:
+        print(f"Warning: Failed to initialize wandb: {e}")
+        use_wandb = False
     
     # Write the network and optimization hyper-parameters in folder config/
     with open(write_config_file + '.txt', 'w') as f:
@@ -139,7 +225,12 @@ def train_val_pipeline(MODEL_NAME, dataset, params, net_params, dirs):
                                                      verbose=True)
     
     epoch_train_losses, epoch_val_losses = [], []
-    epoch_train_MAEs, epoch_val_MAEs = [], [] 
+    epoch_train_MAEs, epoch_val_MAEs = [], []
+    epoch_train_r2, epoch_val_r2 = [], []
+    
+    # Best model tracking
+    best_val_mae = float('inf')
+    best_model_state = None
     
     # batching exception for Diffpool
     drop_last = True if MODEL_NAME == 'DiffPool' else False
@@ -178,39 +269,98 @@ def train_val_pipeline(MODEL_NAME, dataset, params, net_params, dirs):
                 epoch_val_loss, epoch_val_mae = evaluate_network(model, device, val_loader, epoch)
                 _, epoch_test_mae = evaluate_network(model, device, test_loader, epoch)
                 
+                # Compute R² scores
+                model.eval()
+                with torch.no_grad():
+                    # R² for training set
+                    train_preds, train_targets = [], []
+                    for batch_graphs, batch_targets in train_loader:
+                        batch_graphs = batch_graphs.to(device)
+                        batch_x = batch_graphs.ndata['feat'].to(device)
+                        batch_e = batch_graphs.edata['feat'].to(device)
+                        batch_targets = batch_targets.to(device)
+                        
+                        try:
+                            batch_pos_enc = batch_graphs.ndata['pos_enc'].to(device)
+                            batch_scores = model.forward(batch_graphs, batch_x, batch_e, batch_pos_enc)
+                        except:
+                            batch_scores = model.forward(batch_graphs, batch_x, batch_e)
+                        
+                        train_preds.append(batch_scores)
+                        train_targets.append(batch_targets)
+                    
+                    train_r2 = compute_r2(torch.cat(train_targets), torch.cat(train_preds))
+                    
+                    # R² for validation set
+                    val_preds, val_targets = [], []
+                    for batch_graphs, batch_targets in val_loader:
+                        batch_graphs = batch_graphs.to(device)
+                        batch_x = batch_graphs.ndata['feat'].to(device)
+                        batch_e = batch_graphs.edata['feat'].to(device)
+                        batch_targets = batch_targets.to(device)
+                        
+                        try:
+                            batch_pos_enc = batch_graphs.ndata['pos_enc'].to(device)
+                            batch_scores = model.forward(batch_graphs, batch_x, batch_e, batch_pos_enc)
+                        except:
+                            batch_scores = model.forward(batch_graphs, batch_x, batch_e)
+                        
+                        val_preds.append(batch_scores)
+                        val_targets.append(batch_targets)
+                    
+                    val_r2 = compute_r2(torch.cat(val_targets), torch.cat(val_preds))
+                
                 epoch_train_losses.append(epoch_train_loss)
                 epoch_val_losses.append(epoch_val_loss)
                 epoch_train_MAEs.append(epoch_train_mae)
                 epoch_val_MAEs.append(epoch_val_mae)
+                epoch_train_r2.append(train_r2)
+                epoch_val_r2.append(val_r2)
+
+                # Save best model
+                if epoch_val_mae < best_val_mae:
+                    best_val_mae = epoch_val_mae
+                    best_model_state = model.state_dict()
+                    # Save best model
+                    ckpt_dir = os.path.join(root_ckpt_dir, "RUN_")
+                    if not os.path.exists(ckpt_dir):
+                        os.makedirs(ckpt_dir)
+                    torch.save(best_model_state, '{}.pth'.format(ckpt_dir + "/best_model"))
 
                 writer.add_scalar('train/_loss', epoch_train_loss, epoch)
                 writer.add_scalar('val/_loss', epoch_val_loss, epoch)
                 writer.add_scalar('train/_mae', epoch_train_mae, epoch)
                 writer.add_scalar('val/_mae', epoch_val_mae, epoch)
                 writer.add_scalar('test/_mae', epoch_test_mae, epoch)
+                writer.add_scalar('train/_r2', train_r2, epoch)
+                writer.add_scalar('val/_r2', val_r2, epoch)
                 writer.add_scalar('learning_rate', optimizer.param_groups[0]['lr'], epoch)
 
+                # Log to wandb
+                if use_wandb:
+                    try:
+                        wandb.log({
+                            'epoch': epoch,
+                            'train_loss': epoch_train_loss,
+                            'train_mae': epoch_train_mae,
+                            'train_r2': train_r2,
+                            'val_loss': epoch_val_loss,
+                            'val_mae': epoch_val_mae,
+                            'val_r2': val_r2,
+                            'test_mae': epoch_test_mae,
+                            'learning_rate': optimizer.param_groups[0]['lr'],
+                            'epoch_time': time.time() - start
+                        })
+                    except Exception as e:
+                        print(f"Warning: Failed to log to wandb: {e}")
                         
                 t.set_postfix(time=time.time()-start, lr=optimizer.param_groups[0]['lr'],
                               train_loss=epoch_train_loss, val_loss=epoch_val_loss,
                               train_MAE=epoch_train_mae, val_MAE=epoch_val_mae,
-                              test_MAE=epoch_test_mae)
+                              test_MAE=epoch_test_mae, train_R2=train_r2, val_R2=val_r2)
 
 
                 per_epoch_time.append(time.time()-start)
-
-                # Saving checkpoint
-                ckpt_dir = os.path.join(root_ckpt_dir, "RUN_")
-                if not os.path.exists(ckpt_dir):
-                    os.makedirs(ckpt_dir)
-                torch.save(model.state_dict(), '{}.pkl'.format(ckpt_dir + "/epoch_" + str(epoch)))
-
-                files = glob.glob(ckpt_dir + '/*.pkl')
-                for file in files:
-                    epoch_nb = file.split('_')[-1]
-                    epoch_nb = int(epoch_nb.split('.')[0])
-                    if epoch_nb < epoch-1:
-                        os.remove(file)
 
                 scheduler.step(epoch_val_loss)
 
@@ -228,25 +378,121 @@ def train_val_pipeline(MODEL_NAME, dataset, params, net_params, dirs):
         print('-' * 89)
         print('Exiting from training early because of KeyboardInterrupt')
     
+    # Load best model for final evaluation
+    if best_model_state is not None:
+        model.load_state_dict(best_model_state)
+        print("Loaded best model for final evaluation")
+    
+    # Final evaluation
     _, test_mae = evaluate_network(model, device, test_loader, epoch)
     _, train_mae = evaluate_network(model, device, train_loader, epoch)
+    
+    # Compute final R² scores
+    model.eval()
+    with torch.no_grad():
+        # R² for test set
+        test_preds, test_targets = [], []
+        for batch_graphs, batch_targets in test_loader:
+            batch_graphs = batch_graphs.to(device)
+            batch_x = batch_graphs.ndata['feat'].to(device)
+            batch_e = batch_graphs.edata['feat'].to(device)
+            batch_targets = batch_targets.to(device)
+            
+            try:
+                batch_pos_enc = batch_graphs.ndata['pos_enc'].to(device)
+                batch_scores = model.forward(batch_graphs, batch_x, batch_e, batch_pos_enc)
+            except:
+                batch_scores = model.forward(batch_graphs, batch_x, batch_e)
+            
+            test_preds.append(batch_scores)
+            test_targets.append(batch_targets)
+        
+        test_r2 = compute_r2(torch.cat(test_targets), torch.cat(test_preds))
+        
+        # R² for final train set
+        train_preds, train_targets = [], []
+        for batch_graphs, batch_targets in train_loader:
+            batch_graphs = batch_graphs.to(device)
+            batch_x = batch_graphs.ndata['feat'].to(device)
+            batch_e = batch_graphs.edata['feat'].to(device)
+            batch_targets = batch_targets.to(device)
+            
+            try:
+                batch_pos_enc = batch_graphs.ndata['pos_enc'].to(device)
+                batch_scores = model.forward(batch_graphs, batch_x, batch_e, batch_pos_enc)
+            except:
+                batch_scores = model.forward(batch_graphs, batch_x, batch_e)
+            
+            train_preds.append(batch_scores)
+            train_targets.append(batch_targets)
+        
+        train_r2 = compute_r2(torch.cat(train_targets), torch.cat(train_preds))
+    
     print("Test MAE: {:.4f}".format(test_mae))
     print("Train MAE: {:.4f}".format(train_mae))
+    print("Test R²: {:.4f}".format(test_r2))
+    print("Train R²: {:.4f}".format(train_r2))
+    print("Best Val MAE: {:.4f}".format(best_val_mae))
     print("Convergence Time (Epochs): {:.4f}".format(epoch))
     print("TOTAL TIME TAKEN: {:.4f}s".format(time.time()-t0))
     print("AVG TIME PER EPOCH: {:.4f}s".format(np.mean(per_epoch_time)))
 
     writer.close()
 
+    # Log final metrics to wandb
+    if use_wandb:
+        try:
+            wandb.log({
+                'test_loss': 0,  # We don't have test loss from evaluate_network
+                'test_mae': test_mae,
+                'test_r2': test_r2,
+                'train_mae': train_mae,
+                'train_r2': train_r2,
+                'best_val_mae': best_val_mae,
+                'total_training_time': time.time() - t0
+            })
+            wandb.finish()
+        except Exception as e:
+            print(f"Warning: Failed to finish wandb: {e}")
+
+    # Save final results
+    results = {
+        'test_mae': test_mae,
+        'train_mae': train_mae,
+        'test_r2': test_r2,
+        'train_r2': train_r2,
+        'best_val_mae': best_val_mae,
+        'epoch_train_losses': epoch_train_losses,
+        'epoch_val_losses': epoch_val_losses,
+        'epoch_train_mae': epoch_train_MAEs,
+        'epoch_val_mae': epoch_val_MAEs,
+        'epoch_train_r2': epoch_train_r2,
+        'epoch_val_r2': epoch_val_r2,
+        'total_time': time.time() - t0
+    }
+    
+    # Save results to file
+    results_file = os.path.join(os.path.dirname(write_file_name), 'results.pth')
+    torch.save(results, results_file)
+    
+    # Save final metrics to text file
+    with open(os.path.join(os.path.dirname(write_file_name), 'final_metrics.txt'), 'w') as f:
+        f.write(f"Test MAE: {test_mae:.4f}\n")
+        f.write(f"Train MAE: {train_mae:.4f}\n")
+        f.write(f"Test R²: {test_r2:.4f}\n")
+        f.write(f"Train R²: {train_r2:.4f}\n")
+        f.write(f"Best Val MAE: {best_val_mae:.4f}\n")
+        f.write(f"Total Training Time: {time.time() - t0:.2f}s\n")
+
     """
         Write the results in out_dir/results folder
     """
     with open(write_file_name + '.txt', 'w') as f:
         f.write("""Dataset: {},\nModel: {}\n\nparams={}\n\nnet_params={}\n\n{}\n\nTotal Parameters: {}\n\n
-    FINAL RESULTS\nTEST MAE: {:.4f}\nTRAIN MAE: {:.4f}\n\n
+    FINAL RESULTS\nTEST MAE: {:.4f}\nTRAIN MAE: {:.4f}\nTEST R²: {:.4f}\nTRAIN R²: {:.4f}\nBEST VAL MAE: {:.4f}\n\n
     Convergence Time (Epochs): {:.4f}\nTotal Time Taken: {:.4f} hrs\nAverage Time Per Epoch: {:.4f} s\n\n\n"""\
           .format(DATASET_NAME, MODEL_NAME, params, net_params, model, net_params['total_param'],
-                  test_mae, train_mae, epoch, (time.time()-t0)/3600, np.mean(per_epoch_time)))
+                  test_mae, train_mae, test_r2, train_r2, best_val_mae, epoch, (time.time()-t0)/3600, np.mean(per_epoch_time)))
         
 
 
@@ -298,6 +544,16 @@ def main():
     parser.add_argument('--max_time', help="Please give a value for max_time")
     parser.add_argument('--pos_enc_dim', help="Please give a value for pos_enc_dim")
     parser.add_argument('--pos_enc', help="Please give a value for pos_enc")
+    # Labeled training subset controls
+    parser.add_argument('--labeled_ratio', type=float, default=1.0, help='Fraction of labeled training data to use (0,1]')
+    parser.add_argument('--label_split_seed', type=int, default=None, help='Seed for selecting labeled subset')
+    parser.add_argument('--label_indices_path', type=str, default=None, help='Path to JSON file with labeled indices (optional)')
+    # QM9 specific parameters
+    parser.add_argument('--target_property', type=str, default='homo',
+                       choices=['mu', 'alpha', 'homo', 'lumo', 'gap', 'r2', 'zpve', 'U0', 'U', 'H', 'G', 'Cv', 'U0_atom', 'U_atom', 'H_atom', 'G_atom', 'A', 'B', 'C'],
+                       help='Target property to predict from QM9 dataset')
+    parser.add_argument('--use_atom_only', action='store_true',
+                       help='Use atom-only features for QM9 dataset')
     args = parser.parse_args()
     with open(args.config) as f:
         config = json.load(f)
@@ -316,7 +572,20 @@ def main():
         DATASET_NAME = args.dataset
     else:
         DATASET_NAME = config['dataset']
-    dataset = LoadData(DATASET_NAME)
+    
+    # Load dataset with QM9 support
+    if DATASET_NAME in ['QM9', 'QM9Edge', 'QM9Edge_atom_only']:
+        try:
+            from data.qm9edge import QM9EdgeDataset
+            use_atom_only = args.use_atom_only or DATASET_NAME == 'QM9Edge_atom_only'
+            target_property = args.target_property
+            print(f"Loading QM9 dataset for property {target_property} (atom_only: {use_atom_only})...")
+            dataset = QM9EdgeDataset('QM9Edge', use_atom_only=use_atom_only, target_property=target_property)
+        except ImportError:
+            print("Warning: QM9EdgeDataset not found, falling back to LoadData")
+            dataset = LoadData(DATASET_NAME)
+    else:
+        dataset = LoadData(DATASET_NAME)
     if args.out_dir is not None:
         out_dir = args.out_dir
     else:
@@ -343,6 +612,13 @@ def main():
         params['print_epoch_interval'] = int(args.print_epoch_interval)
     if args.max_time is not None:
         params['max_time'] = float(args.max_time)
+    # inject labeled subset controls
+    if args.labeled_ratio is not None:
+        params['labeled_ratio'] = float(args.labeled_ratio)
+    if args.label_split_seed is not None:
+        params['label_split_seed'] = int(args.label_split_seed)
+    if args.label_indices_path is not None:
+        params['label_indices_path'] = str(args.label_indices_path)
     # network parameters
     net_params = config['net_params']
     net_params['device'] = device
@@ -401,11 +677,13 @@ def main():
     # ZINC
     net_params['num_atom_type'] = dataset.num_atom_type
     net_params['num_bond_type'] = dataset.num_bond_type
+    
+    # Set n_classes for regression
+    net_params['n_classes'] = 1
 
     
     if MODEL_NAME == 'DiffPool':
-        # calculate assignment dimension: pool_ratio * largest graph's maximum
-        # number of nodes  in the dataset
+        # calculate assignment dimension: pool_ratio * largest graph's maximum number of nodes in the dataset
         num_nodes = [dataset.train[i][0].number_of_nodes() for i in range(len(dataset.train))]
         max_num_node = max(num_nodes)
         net_params['assign_dim'] = int(max_num_node * net_params['pool_ratio']) * net_params['batch_size']
@@ -414,10 +692,11 @@ def main():
         num_nodes = [dataset.train[i][0].number_of_nodes() for i in range(len(dataset.train))]
         net_params['avg_node_num'] = int(np.ceil(np.mean(num_nodes)))
     
-    root_log_dir = out_dir + 'logs/' + MODEL_NAME + "_" + DATASET_NAME + "_GPU" + str(config['gpu']['id']) + "_" + time.strftime('%Hh%Mm%Ss_on_%b_%d_%Y')
-    root_ckpt_dir = out_dir + 'checkpoints/' + MODEL_NAME + "_" + DATASET_NAME + "_GPU" + str(config['gpu']['id']) + "_" + time.strftime('%Hh%Mm%Ss_on_%b_%d_%Y')
-    write_file_name = out_dir + 'results/result_' + MODEL_NAME + "_" + DATASET_NAME + "_GPU" + str(config['gpu']['id']) + "_" + time.strftime('%Hh%Mm%Ss_on_%b_%d_%Y')
-    write_config_file = out_dir + 'configs/config_' + MODEL_NAME + "_" + DATASET_NAME + "_GPU" + str(config['gpu']['id']) + "_" + time.strftime('%Hh%Mm%Ss_on_%b_%d_%Y')
+    ratio_tag = f"_ratio{params.get('labeled_ratio', 1.0):.3f}"
+    root_log_dir = out_dir + 'logs/' + MODEL_NAME + "_" + DATASET_NAME + ratio_tag + "_GPU" + str(config['gpu']['id']) + "_" + time.strftime('%Hh%Mm%Ss_on_%b_%d_%Y')
+    root_ckpt_dir = out_dir + 'checkpoints/' + MODEL_NAME + "_" + DATASET_NAME + ratio_tag + "_GPU" + str(config['gpu']['id']) + "_" + time.strftime('%Hh%Mm%Ss_on_%b_%d_%Y')
+    write_file_name = out_dir + 'results/result_' + MODEL_NAME + "_" + DATASET_NAME + ratio_tag + "_GPU" + str(config['gpu']['id']) + "_" + time.strftime('%Hh%Mm%Ss_on_%b_%d_%Y')
+    write_config_file = out_dir + 'configs/config_' + MODEL_NAME + "_" + DATASET_NAME + ratio_tag + "_GPU" + str(config['gpu']['id']) + "_" + time.strftime('%Hh%Mm%Ss_on_%b_%d_%Y')
     dirs = root_log_dir, root_ckpt_dir, write_file_name, write_config_file
 
     if not os.path.exists(out_dir + 'results'):
@@ -436,7 +715,8 @@ def main():
     
     
     
-main()    
+if __name__ == '__main__':
+    main()    
 
 
 

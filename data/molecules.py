@@ -218,7 +218,17 @@ def positional_encoding(g, pos_enc_dim):
     """
 
     # Laplacian
-    A = g.adjacency_matrix_scipy(return_edge_ids=False).astype(float)
+    # 兼容不同DGL版本的邻接矩阵API
+    try:
+        # DGL 支持直接返回 scipy 稀疏矩阵
+        A = g.adjacency_matrix(scipy_fmt='csr')  # type: ignore
+    except Exception:
+        try:
+            # 旧版本API
+            A = g.adj(scipy_fmt='csr')  # type: ignore
+        except Exception:
+            # 最保守回退：转为dense再构造scipy稀疏矩阵（ZINC图较小，可接受）
+            A = sp.csr_matrix(g.adjacency_matrix().to_dense().cpu().numpy())
     N = sp.diags(dgl.backend.asnumpy(g.in_degrees()).clip(1) ** -0.5, dtype=float)
     L = sp.eye(g.number_of_nodes()) - N * A * N
 
@@ -267,7 +277,8 @@ class MoleculeDataset(torch.utils.data.Dataset):
     def collate(self, samples):
         # The input samples is a list of pairs (graph, label).
         graphs, labels = map(list, zip(*samples))
-        labels = torch.tensor(np.array(labels)).unsqueeze(1)
+        # 修复：直接使用 torch.stack 而不是 np.array，因为 labels 是 tensor 列表
+        labels = torch.stack(labels)
         #tab_sizes_n = [ graphs[i].number_of_nodes() for i in range(len(graphs))]
         #tab_snorm_n = [ torch.FloatTensor(size,1).fill_(1./float(size)) for size in tab_sizes_n ]
         #snorm_n = torch.cat(tab_snorm_n).sqrt()  
@@ -282,7 +293,8 @@ class MoleculeDataset(torch.utils.data.Dataset):
     def collate_dense_gnn(self, samples, edge_feat):
         # The input samples is a list of pairs (graph, label).
         graphs, labels = map(list, zip(*samples))
-        labels = torch.tensor(np.array(labels)).unsqueeze(1)
+        # 修复：直接使用 torch.stack 而不是 np.array，因为 labels 是 tensor 列表
+        labels = torch.stack(labels)
         #tab_sizes_n = [ graphs[i].number_of_nodes() for i in range(len(graphs))]
         #tab_snorm_n = [ torch.FloatTensor(size,1).fill_(1./float(size)) for size in tab_sizes_n ]
         #snorm_n = tab_snorm_n[0][0].sqrt()  

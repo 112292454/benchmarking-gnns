@@ -1,0 +1,34 @@
+{
+    "model": "GIN",
+    "dataset": "QM9Edge",
+    "out_dir": "./out/QM9Edge_graph_regression/GIN",
+    "params": {
+        "seed": 41,
+        "epochs": 1000,
+        "init_lr": 0.001,
+        "lr_reduce_factor": 0.5,
+        "lr_schedule_patience": 100,
+        "min_lr": 1e-06,
+        "weight_decay": 0.0,
+        "max_time": 24,
+        "batch_size": 64,
+        "print_epoch_interval": 50
+    },
+    "net_params": {
+        "model": "GIN",
+        "L": 4,
+        "hidden_dim": 128,
+        "out_dim": 128,
+        "residual": true,
+        "edge_feat": true,
+        "readout": "mean",
+        "in_feat_dropout": 0.0,
+        "dropout": 0.0,
+        "batch_norm": true,
+        "self_loop": false,
+        "pos_enc": false,
+        "pos_enc_dim": 8,
+        "n_mlp_GIN": 2,
+        "learn_eps_GIN": true
+    }
+}

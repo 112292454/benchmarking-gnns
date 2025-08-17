@@ -14,8 +14,13 @@ from dgl.nn.pytorch import GraphConv
     
 # Sends a message of node feature h
 # Equivalent to => return {'m': edges.src['h']}
-msg = fn.copy_src(src='h', out='m')
-reduce = fn.mean('m', 'h')
+import dgl.function as fn
+try:
+    msg = fn.copy_src(src='h', out='m')
+except AttributeError:
+    # For newer DGL versions
+    msg = fn.copy_u(u='h', out='m')
+reduce = fn.mean(msg='m', out='h')
 
 class NodeApplyModule(nn.Module):
     # Update node feature h_v with (Wh_v+b)

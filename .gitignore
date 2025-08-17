@@ -3,6 +3,8 @@
 **/*.ipynb_checkpoints/
 **/__pycache__
 out/
+zinc_converted_data/
+new_data/
 
 gmail.py
 
@@ -23,6 +25,8 @@ data/molecules/zinc_full/*.pickle
 data/molecules/aqsol_graph_raw/
 data/molecules/aqsol_graph_raw/*.pickle
 data/molecules/*.csv
+data/QM9Edge/*.pkl
+data/molecules/asqol_graph_raw/*.pickle
 
 #TSP
 data/TSP/*.txt
@@ -52,3 +56,6 @@ data/WikiCS/*.json
 
 scripts/StatisticalResults/cycles.ipynb
 scripts/StatisticalResults/wikics.ipynb
+
+wandb
+

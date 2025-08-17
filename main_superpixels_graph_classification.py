@@ -101,6 +101,41 @@ def train_val_pipeline(MODEL_NAME, dataset, params, net_params, dirs):
             dataset._add_self_loops()
     
     trainset, valset, testset = dataset.train, dataset.val, dataset.test
+    # Optional: reduce labeled training data by ratio (for classification parity with regression pipeline)
+    labeled_ratio = float(params.get('labeled_ratio', 1.0))
+    label_split_seed = params.get('label_split_seed', None)
+    label_indices_path = params.get('label_indices_path', None)
+    selected_indices = None
+    if labeled_ratio < 1.0:
+        # Load precomputed indices if provided
+        if label_indices_path is not None and os.path.isfile(label_indices_path):
+            try:
+                with open(label_indices_path, 'r') as fidx:
+                    selected_indices = json.load(fidx)
+                print(f"[I] Loaded labeled indices from {label_indices_path} (num={len(selected_indices)})")
+            except Exception as e:
+                print(f"[W] Could not read label_indices_path '{label_indices_path}': {e}. Will regenerate indices.")
+                selected_indices = None
+        if selected_indices is None:
+            import numpy as _np
+            n_total = len(trainset)
+            n_keep = max(1, int(round(n_total * labeled_ratio)))
+            rng = _np.random.RandomState(label_split_seed) if label_split_seed is not None else _np.random
+            all_idx = _np.arange(n_total)
+            rng.shuffle(all_idx)
+            selected_indices = _np.sort(all_idx[:n_keep]).tolist()
+            print(f"[I] Using labeled_ratio={labeled_ratio:.3f}, seed={label_split_seed} -> labeled {n_keep}/{n_total}")
+        # Subset trainset
+        trainset = [trainset[i] for i in selected_indices]
+        # Persist if not provided
+        if label_indices_path is None:
+            indices_out = dirs[2] + '_labeled_indices.json'
+            try:
+                with open(indices_out, 'w') as fidx_out:
+                    json.dump(selected_indices, fidx_out)
+                print(f"[I] Saved labeled indices to {indices_out}")
+            except Exception as e:
+                print(f"[W] Failed to save labeled indices: {e}")
         
     root_log_dir, root_ckpt_dir, write_file_name, write_config_file = dirs
     device = net_params['device']
@@ -240,6 +275,17 @@ def train_val_pipeline(MODEL_NAME, dataset, params, net_params, dirs):
     Convergence Time (Epochs): {:.4f}\nTotal Time Taken: {:.4f} hrs\nAverage Time Per Epoch: {:.4f} s\n\n\n"""\
           .format(DATASET_NAME, MODEL_NAME, params, net_params, model, net_params['total_param'],
                   np.mean(np.array(test_acc))*100, np.mean(np.array(train_acc))*100, epoch, (time.time()-t0)/3600, np.mean(per_epoch_time)))
+
+    # Write unified final metrics for external aggregation
+    try:
+        results_dir = os.path.join(os.path.dirname(write_file_name), 'final_metrics.txt')
+        total_time_sec = time.time() - t0
+        with open(results_dir, 'w') as mf:
+            mf.write(f"Test Accuracy: {float(np.mean(np.array(test_acc))):.6f}\n")
+            mf.write(f"Train Accuracy: {float(np.mean(np.array(train_acc))):.6f}\n")
+            mf.write(f"Total Training Time: {total_time_sec:.2f}s\n")
+    except Exception as _:
+        pass
                
 
 
@@ -289,6 +335,10 @@ def main():
     parser.add_argument('--cat', help="Please give a value for cat")
     parser.add_argument('--self_loop', help="Please give a value for self_loop")
     parser.add_argument('--max_time', help="Please give a value for max_time")
+    # Labeled training subset controls (parity with regression)
+    parser.add_argument('--labeled_ratio', type=float, default=1.0, help='Fraction of labeled training data to use (0,1]')
+    parser.add_argument('--label_split_seed', type=int, default=None, help='Seed for selecting labeled subset')
+    parser.add_argument('--label_indices_path', type=str, default=None, help='Path to JSON file with labeled indices (optional)')
     args = parser.parse_args()
     with open(args.config) as f:
         config = json.load(f)
@@ -334,6 +384,13 @@ def main():
         params['print_epoch_interval'] = int(args.print_epoch_interval)
     if args.max_time is not None:
         params['max_time'] = float(args.max_time)
+    # inject labeled subset controls
+    if hasattr(args, 'labeled_ratio') and args.labeled_ratio is not None:
+        params['labeled_ratio'] = float(args.labeled_ratio)
+    if hasattr(args, 'label_split_seed') and args.label_split_seed is not None:
+        params['label_split_seed'] = int(args.label_split_seed)
+    if hasattr(args, 'label_indices_path') and args.label_indices_path is not None:
+        params['label_indices_path'] = str(args.label_indices_path)
     # network parameters
     net_params = config['net_params']
     net_params['device'] = device
