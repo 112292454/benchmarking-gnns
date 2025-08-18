@@ -45,6 +45,11 @@ def LoadData(DATASET_NAME):
         from data.gnn_synthetic_use import SYNTHETICGnnDataset
         return SYNTHETICGnnDataset('SYNTHETIC')
 
+    # Optional: official TU dataset access for DBLP_v1 (for debugging/ablation)
+    if DATASET_NAME == 'DBLP_v1_official':
+        from data.tu_official_mem import DBLPv1OfficialDataset
+        return DBLPv1OfficialDataset('DBLP_v1')
+
     # handling for the TU Datasets (legacy path)
     TU_DATASETS = ['ENZYMES', 'DD', 'PROTEINS_full']
     if DATASET_NAME in TU_DATASETS:
